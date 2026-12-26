@@ -36,8 +36,10 @@ import com.datastax.oss.driver.shaded.guava.common.collect.ImmutableMap;
 import com.datastax.oss.protocol.internal.Frame;
 import com.datastax.oss.protocol.internal.ProtocolConstants;
 import com.datastax.oss.protocol.internal.request.Options;
+import com.datastax.oss.protocol.internal.request.Query;
 import com.datastax.oss.protocol.internal.request.Register;
 import com.datastax.oss.protocol.internal.request.Startup;
+import com.datastax.oss.protocol.internal.response.Error;
 import com.datastax.oss.protocol.internal.response.Ready;
 import com.datastax.oss.protocol.internal.response.Supported;
 import io.netty.channel.ChannelFuture;
@@ -67,6 +69,8 @@ public class ProtocolInitHandlerGracefulDisconnectTest extends ChannelHandlerTes
               ImmutableList.of("3.4.7")));
   private static final Supported SUPPORTED_WITHOUT_GRACEFUL_DISCONNECT =
       new Supported(ImmutableMap.of("CQL_VERSION", ImmutableList.of("3.4.7")));
+  private static final Error SERVER_SHUTTING_DOWN =
+      new Error(ProtocolConstants.ErrorCode.OVERLOADED, "Server is shutting down");
 
   @Mock private InternalDriverContext internalDriverContext;
   @Mock private DriverConfig driverConfig;
@@ -123,7 +127,7 @@ public class ProtocolInitHandlerGracefulDisconnectTest extends ChannelHandlerTes
     return channel.connect(new InetSocketAddress("localhost", 9042));
   }
 
-  /** Completes the OPTIONS and STARTUP steps. */
+  /** Completes the OPTIONS, STARTUP and cluster name query steps. */
   private void initUntilAfterClusterName(Supported supportedResponse) {
     Frame optionsFrame = readOutboundFrame();
     assertThat(optionsFrame.message).isInstanceOf(Options.class);
@@ -207,6 +211,50 @@ public class ProtocolInitHandlerGracefulDisconnectTest extends ChannelHandlerTes
 
     assertThat(connectFuture).isSuccess();
     assertThat((Object) channel.readOutbound()).isNull();
+  }
+
+  // A channel that is still initializing when the node starts draining is not subscribed to
+  // GRACEFUL_DISCONNECT yet, so the server answers its requests with OVERLOADED (OPTIONS and
+  // STARTUP are answered before dispatch and are never rejected). The init must fail and close the
+  // channel, not hang or succeed half-registered, so that the pool handles it as an ordinary
+  // connection error.
+
+  @Test
+  public void should_fail_init_when_cluster_name_query_is_rejected_because_server_is_draining() {
+    ChannelFuture connectFuture =
+        connectWithEvents(ImmutableList.of(ProtocolConstants.EventType.GRACEFUL_DISCONNECT));
+
+    Frame optionsFrame = readOutboundFrame();
+    writeInboundFrame(optionsFrame, SUPPORTED_WITH_GRACEFUL_DISCONNECT);
+    writeInboundFrame(readOutboundFrame(), new Ready());
+    Frame clusterNameFrame = readOutboundFrame();
+    assertThat(clusterNameFrame.message).isInstanceOf(Query.class);
+    writeInboundFrame(clusterNameFrame, SERVER_SHUTTING_DOWN);
+
+    assertFailedBecauseServerIsDraining(connectFuture);
+  }
+
+  @Test
+  public void should_fail_init_when_register_is_rejected_because_server_is_draining() {
+    ChannelFuture connectFuture =
+        connectWithEvents(ImmutableList.of(ProtocolConstants.EventType.GRACEFUL_DISCONNECT));
+
+    initUntilAfterClusterName(SUPPORTED_WITH_GRACEFUL_DISCONNECT);
+    Frame registerFrame = readOutboundFrame();
+    assertThat(registerFrame.message).isInstanceOf(Register.class);
+    writeInboundFrame(registerFrame, SERVER_SHUTTING_DOWN);
+
+    assertFailedBecauseServerIsDraining(connectFuture);
+  }
+
+  private void assertFailedBecauseServerIsDraining(ChannelFuture connectFuture) {
+    assertThat(connectFuture)
+        .isFailed(
+            e ->
+                assertThat(e)
+                    .hasMessageContaining("OVERLOADED")
+                    .hasMessageContaining("Server is shutting down"));
+    assertThat(channel.closeFuture()).isSuccess();
   }
 
   @Test
